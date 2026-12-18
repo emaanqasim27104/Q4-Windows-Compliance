@@ -24,6 +24,7 @@ $problems=@()
 $listenerOK=$true
 try { $listening=@(Get-NetTCPConnection -State Listen) }
 catch { $listenerOK=$false; $listening=@(); $problems+="Listener query: $_" }
+Write-Host "Collected listeners for slot $Slot. Reading active firewall rules."
 $profiles=@()
 $rules=@()
 $fwOK=$true
@@ -63,13 +64,28 @@ $disk=[ordered]@{}
 function Invoke-DiskTask([string]$Task,[string]$Option) {
  $log=Join-Path $out "$Task.txt"
  $err=Join-Path $out "$Task.stderr.txt"
- & "$env:SystemRoot\System32\defrag.exe" 'C:' $Option '/U' '/V' 1> $log 2> $err
- $code=$LASTEXITCODE
- $body=Get-Content -LiteralPath $log -Raw
- $stderr=if (Test-Path $err) {Get-Content -LiteralPath $err -Raw} else {''}
+ Write-Host "Starting $Task on C: at $([datetime]::UtcNow.ToString('o'))"
+ $proc=New-Object System.Diagnostics.Process
+ $proc.StartInfo.FileName="$env:SystemRoot\System32\defrag.exe"
+ $proc.StartInfo.Arguments="C: $Option /U /V"
+ $proc.StartInfo.UseShellExecute=$false
+ $proc.StartInfo.CreateNoWindow=$true
+ $proc.StartInfo.RedirectStandardOutput=$true
+ $proc.StartInfo.RedirectStandardError=$true
+ [void]$proc.Start()
+ $stream=$proc.StandardOutput.ReadToEndAsync()
+ $errors=$proc.StandardError.ReadToEndAsync()
+ $proc.WaitForExit()
+ $code=$proc.ExitCode
+ $body=$stream.Result
+ $stderr=$errors.Result
+ $proc.Dispose()
+ [IO.File]::WriteAllText($log,$body,[Text.Encoding]::Unicode)
+ if ($stderr) { [IO.File]::WriteAllText($err,$stderr,[Text.Encoding]::Unicode) }
+ Write-Host "Finished $Task with exit $code"
  $status=if ($code -eq 0 -and $body) {'Completed'} else {'Error'}
  $disk[$Task]=[ordered]@{Command="defrag C: $Option /U /V";Status=$status;ExitCode=$code;Output=$body;ErrorText=$stderr}
- if (!$stderr -and (Test-Path $err)) { Remove-Item -LiteralPath $err }
+
 }
 Invoke-DiskTask 'analysis' '/A'
 if ($Optimize) { Invoke-DiskTask 'maintenance' '/O' }
