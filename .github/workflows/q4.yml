@@ -1,0 +1,84 @@
+name: Q4 Windows compliance
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/q4.yml', 'Invoke-RemotePolicyProbe.ps1']
+permissions:
+  contents: read
+jobs:
+  endpoint:
+    name: Audit client ${{ matrix.slot }}
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4]
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Collect Windows settings and optimize the disposable system volume
+        shell: powershell
+        run: |
+          .\Invoke-RemotePolicyProbe.ps1 -Slot ${{ matrix.slot }} -Optimize
+      - name: Capture actual PowerShell output
+        if: always()
+        shell: powershell
+        run: |
+          $folder = "$pwd\Evidence\client-${{ matrix.slot }}"
+          if (!(Test-Path "$folder\summary.txt")) { throw 'No summary' }
+          if (![Environment]::UserInteractive) { Write-Warning 'No interactive screen'; return }
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $cmd = "Clear-Host; Get-Content -LiteralPath '$folder\summary.txt'; Write-Host ''; Get-Content -LiteralPath '$folder\maintenance.txt' | Where-Object { `$_ -match 'completed|Invoking|fragmented|Volume size|free space|trimmed|not supported' } | Select-Object -Last 6; Start-Sleep -Seconds 25"
+          $window=Start-Process powershell.exe -ArgumentList "-NoProfile -Command `"$cmd`"" -WindowStyle Maximized -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            $bounds=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $img=[Drawing.Bitmap]::new($bounds.Width,$bounds.Height)
+            $g=[Drawing.Graphics]::FromImage($img)
+            $g.CopyFromScreen(0,0,0,0,$bounds.Size)
+            $img.Save("$folder\screen.png",[Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose()
+            $img.Dispose()
+          } finally { if (!$window.HasExited) { $window.Kill() } }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: endpoint-${{ matrix.slot }}
+          path: Evidence/client-${{ matrix.slot }}/
+          if-no-files-found: error
+          retention-days: 7
+  combine:
+    name: Consolidate audit
+    needs: endpoint
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: endpoint-*
+          path: collected
+      - name: Verify four records and assemble audit
+        shell: python
+        run: |
+          import json, pathlib, os
+          root=pathlib.Path('collected')
+          rows=[json.loads(p.read_text(encoding='utf-8-sig')) for p in sorted(root.glob('*/audit.json'))]
+          assert [r['Slot'] for r in rows]==[1,2,3,4]
+          problems=[]
+          for r in rows:
+              assert r['TargetIP']=='192.168.88.'+str(9+r['Slot'])
+              assert [p['Port'] for p in r['Ports']]==[80,3389,22,8291]
+              if r['Problems'] or any(r['Disk'][k]['Status']!='Completed' for k in ['analysis','maintenance']):
+                  problems.append(r['Slot'])
+          pathlib.Path('Q4-Audit.json').write_text(json.dumps(dict(run=os.environ['GITHUB_RUN_ID'],clients=rows,review=problems),indent=2))
+          print('Four client records merged. Review required for slots:',problems)
+          if problems: print('::warning::Review individual disk or audit results')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: combined-audit
+          path: Q4-Audit.json
+          retention-days: 7
